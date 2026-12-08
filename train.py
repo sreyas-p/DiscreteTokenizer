@@ -82,7 +82,9 @@ def main():
     print(f"{args.modality} {args.variant} ({VARIANTS[args.variant]}): {bits_per_item(args.modality, model):.0f} "
           f"bits/{spec.unit}, {sum(p.numel() for p in model.trainable_parameters()) / 1e6:.2f}M trainable params, "
           f"device {device}")
-    amp = dict(device_type=device.type, dtype=torch.bfloat16, enabled=device.type == "cuda")
+    # bf16 only where the GPU supports it (not on T4/P100, where it is slow); quantizers always run in fp32
+    use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported(including_emulation=False)
+    amp = dict(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16)
     log = open(out / "log.jsonl", "a")
     sums, t0 = {}, time.time()
     model.train()
