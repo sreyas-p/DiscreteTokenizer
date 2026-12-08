@@ -2,21 +2,23 @@
 
 [![CI](https://github.com/sreyas-p/DiscreteTokenizer/actions/workflows/ci.yml/badge.svg)](https://github.com/sreyas-p/DiscreteTokenizer/actions/workflows/ci.yml)
 
-**Software product:** a command-line research toolkit that trains and evaluates discrete image tokenizers.
-**Tech stack:** Python 3.10+, PyTorch, torchvision, 🤗 Diffusers (pretrained VQ-VAE decoder), vector-quantize-pytorch,
-LPIPS, TorchMetrics and pytest. Training runs on a CUDA GPU, and CPU works for tests and smoke runs. 
+**Software product:** a research toolkit and interactive app that trains, evaluates and demos discrete image and audio
+tokenizers.
+**Tech stack:** Python 3.10+, PyTorch (+ torchvision, torchaudio), 🤗 Diffusers and Transformers (pretrained decoders),
+vector-quantize-pytorch, Gradio (app), LPIPS, TorchMetrics, pystoi, matplotlib and pytest. Training runs on a CUDA GPU
+(see the [Colab notebook](notebooks/DiscreteTokenizer.ipynb)); CPU works for tests and smoke runs.
 
-A small discrete image tokenizer for CelebA faces at 64×64. **Only the encoder is trained.** The decoder is a
-frozen, pretrained **VQ-VAE** decoder: the VQ-f4 autoencoder released with Latent Diffusion and trained on
-CelebA-HQ faces (see [Citations](#citations)).
+Discrete tokenizers for CelebA faces (64×64) and LibriSpeech speech (16 kHz). **Only the encoder is trained.** Each
+decoder is frozen and pretrained: the VQ-f4 VQ-VAE released with Latent Diffusion (trained on CelebA-HQ faces) for
+images, and the Descript Audio Codec for speech (see [Citations](#citations)).
 
 ```
-x (3×64×64) ─► Encoder ─► 16×16×64 ─► Quantizer ─► 256 tokens ─► 1×1 conv ─► 16×16×3 ─► frozen VQ-VAE decoder ─► x̂
-              [trained]              [trained]                    [trained]             [pretrained, not trained]
+image  64×64×3   ─► Encoder ─► 16×16×64 ─► Quantizer (1 stage)  ─► 256 tokens/image  ─► bridge ─► 16×16×3  ─► frozen VQ-VAE ─► x̂
+audio  1 s, 16 kHz ─► Encoder ─► 50×128  ─► Quantizer (4 stages) ─► 50×4 tokens/second ─► bridge ─► 50×1024 ─► frozen DAC    ─► x̂
+                     [trained]              [trained]                                     [trained]             [not trained]
 ```
 
-Our own quantizer produces the tokens. The pretrained VQ-VAE's codebook is skipped (`force_not_quantize=True`), and only
-its decoder is used.
+Our own quantizer produces the tokens; the decoders' own codebooks are skipped and only their decoders are used.
 
 ## Project plan
 
@@ -30,7 +32,7 @@ has four kinds of users:
 
 | Role | Goal | How the toolkit supports it |
 |---|---|---|
-| **Researcher / student** (main user) | Find out which collapse fix works best at a fixed bitrate | `train.py --variant {A,B,C,D}` trains one tokenizer, `evaluate.py` adds a comparable row to `results/results.csv`, and `log.jsonl` tracks usage, perplexity and dead codes over training |
+| **Researcher / student** (main user) | Find out which collapse fix works best at a fixed bitrate | `train.py --modality {image,audio} --variant {A,B,C,D}` trains one tokenizer, `evaluate.py` adds a comparable row to `results/results.csv`, and `log.jsonl` tracks usage, perplexity and dead codes over training |
 | **Generative-model builder** | Get discrete image tokens for a downstream model (e.g. a transformer that generates faces) | `Tokenizer.tokenize(x)` returns a `16×16` grid of token ids per image, and `Tokenizer(...)(x)` decodes back to pixels with the frozen decoder |
 | **Reader / reviewer** (instructor, TA, classmate) | Check and reproduce the results | One command per run, seed 0 everywhere, and a fixed eval split (first 10k CelebA test images). `pytest` checks the core math on CPU with no downloads, and `--smoke` checks the full pipeline in about a minute |
 | **Contributor** | Add a new quantizer and compare it fairly | Implement the one-method interface in `tok/quantizers.py` (`z → z_q, ids, aux_loss`). The tests check shapes, the bit budget and that the decoder stays frozen |
@@ -83,6 +85,19 @@ quantizer comparison.
 Code: MIT, see [LICENSE.md](LICENSE.md). The pretrained decoder weights and the CelebA dataset keep their own licenses
 and terms. CelebA is available for non-commercial research purposes only.
 
+## Interactive app
+
+```bash
+python app.py            # http://127.0.0.1:7860 ; in Colab: python app.py --share for a public link
+```
+
+- **Image tab:** upload any face. For every trained variant: the 16×16 token map (one color per code), the decoded face,
+  how many distinct codes the image used, PSNR, and the raw token ids.
+- **Audio tab:** upload or record speech. For every variant: the tokens per residual stage, the decoded spectrogram,
+  playable decoded audio and SI-SDR.
+- **Codebook collapse tab:** usage and perplexity over training for every variant, images next to audio, plus
+  `results/results.csv`.
+
 ## Setup
 
 ```bash
@@ -97,17 +112,29 @@ CelebA goes in `data/celeba/`, or anywhere you point `--data-root`. Either the o
 [CelebA page](https://mmlab.ie.cuhk.edu.hk/projects/CelebA.html) or the
 [Kaggle copy](https://www.kaggle.com/datasets/jessicali9530/celeba-dataset), unzipped as is.
 Images are center-cropped to 178×178 and resized to 64×64. Evaluation uses the first 10,000 images of the official
-test split, which are never trained on. The pretrained decoder downloads from Hugging Face on first use.
+test split, which are never trained on.
+
+Speech: any folder of `.flac`/`.wav` files, e.g. [LibriSpeech](https://www.openslr.org/12) extracted under
+`data/` (`--train-split train-clean-100` or `dev-clean`, `--test-split test-clean`). Files are resampled to 16 kHz;
+training uses random 1 s crops, evaluation the first 4 s of the first 200 test utterances.
+
+The pretrained decoders download from Hugging Face on first use.
 
 ## Run
 
+The easiest way to run everything on a free GPU is the [Colab notebook](notebooks/DiscreteTokenizer.ipynb).
+
 ```bash
-python train.py --variant B                 # 30k steps, batch 64, AdamW lr 2e-4, seed 0
-python evaluate.py --ckpt runs/B/last.pt    # adds a row to results/results.csv + results/recon_B.png
+python train.py --modality image --variant B --steps 5000      # batch 64, AdamW lr 2e-4, seed 0 -> runs/image_B/
+python train.py --modality audio --variant B --steps 5000      # batch 32 -> runs/audio_B/  (add --resume to continue)
+python evaluate.py --ckpt runs/image_B/last.pt                 # adds a row to results/results.csv
+python plot.py                                                 # results/collapse.png: collapse over training
 
-for v in A B C D; do python train.py --variant $v && python evaluate.py --ckpt runs/$v/last.pt; done
+for m in image audio; do for v in A B C D; do
+  python train.py --modality $m --variant $v --steps 5000 && python evaluate.py --ckpt runs/${m}_$v/last.pt
+done; done
 
-python train.py --variant A --smoke --steps 50 --lpips-weight 0   # pipeline check: random data + random decoder
+python train.py --modality audio --variant A --smoke --steps 20   # pipeline check: random data + random decoder
 
 python demo.py          # live demo (~1 min on CPU): codebook usage of A vs B
 python demo.py --show   # same, then opens the reconstruction grid and token maps
@@ -118,14 +145,17 @@ Every variant uses the same data, steps, seed, encoder, decoder and bit budget. 
 ## Files
 
 ```
-tok/data.py        CelebA loader (64×64, [-1, 1])
-tok/model.py       encoder (×4 downsampling) + quantizer + projection in front of the frozen decoder
-tok/quantizers.py  variants A–D behind one interface
-tok/decoder.py     the borrowed pretrained VQ-VAE decoder (frozen)
-tok/metrics.py     usage, perplexity, dead codes, PSNR
-demo.py            live demo of codebook collapse
-.github/workflows/ci.yml  CI: lint, unit tests and a smoke train + evaluate on every push and pull request
-train.py, evaluate.py, tests/test_core.py
+tok/modalities.py  ImageSpec and AudioSpec: everything that differs between modalities, behind one interface
+tok/model.py       image and audio encoders + the shared Tokenizer (encoder, quantizer, bridge, frozen decoder)
+tok/quantizers.py  variants A–D, single-stage or residual
+tok/decoder.py     the borrowed pretrained decoders (frozen): VQ-VAE for images, DAC for audio
+tok/data.py        CelebA and LibriSpeech loaders
+tok/metrics.py     usage, perplexity, dead codes, PSNR, SI-SDR, multi-resolution STFT loss
+tok/viz.py         token maps, spectrograms, collapse curves
+train.py, evaluate.py, plot.py, app.py, demo.py
+notebooks/DiscreteTokenizer.ipynb   Colab: data, training, evaluation, plots and the app
+tests/test_core.py                  unit + integration tests (CPU, no downloads)
+.github/workflows/ci.yml            CI: lint, tests, smoke train + evaluate + plot for both modalities
 ```
 
 ## Citations
@@ -153,7 +183,15 @@ CelebA-HQ and loaded with [🤗 Diffusers](https://github.com/huggingface/diffus
 }
 ```
 
-**Dataset.** CelebA, with CelebA-HQ (Karras et al., *Progressive Growing of GANs*, ICLR 2018) for the decoder's pretraining.
+**Audio decoder (pretrained, used frozen).** The decoder of the Descript Audio Codec for 16 kHz audio,
+[`descript/dac_16khz`](https://huggingface.co/descript/dac_16khz), loaded with
+[🤗 Transformers](https://github.com/huggingface/transformers). Kumar et al. *High-Fidelity Audio Compression with
+Improved RVQGAN.* NeurIPS 2023, arXiv:2306.06546.
+
+**Speech data.** LibriSpeech: Panayotov, Chen, Povey, Khudanpur. *LibriSpeech: an ASR corpus based on public domain
+audio books.* ICASSP 2015.
+
+**Image dataset.** CelebA, with CelebA-HQ (Karras et al., *Progressive Growing of GANs*, ICLR 2018) for the decoder's pretraining.
 
 ```bibtex
 @inproceedings{liu2015celeba,
@@ -171,3 +209,5 @@ CelebA-HQ and loaded with [🤗 Diffusers](https://github.com/huggingface/diffus
 - FSQ: Mentzer, Minnen, Agustsson, Tschannen. *Finite Scalar Quantization: VQ-VAE Made Simple.* ICLR 2024, arXiv:2309.15505
 - Variants B–D use [lucidrains/vector-quantize-pytorch](https://github.com/lucidrains/vector-quantize-pytorch) v1.31.6
 - LPIPS: Zhang, Isola, Efros, Shechtman, Wang. *The Unreasonable Effectiveness of Deep Features as a Perceptual Metric.* CVPR 2018
+- Residual quantization: Zeghidour et al. *SoundStream.* 2021, arXiv:2107.03312. Multi-resolution STFT loss: Yamamoto et al. *Parallel WaveGAN.* ICASSP 2020
+- STOI: Taal et al. 2011, via [pystoi](https://github.com/mpariente/pystoi). App built with [Gradio](https://www.gradio.app)

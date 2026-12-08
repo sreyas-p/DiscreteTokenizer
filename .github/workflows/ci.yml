@@ -17,7 +17,7 @@ jobs:
 
       - name: Install dependencies (CPU-only PyTorch)
         run: |
-          pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cpu
           pip install -r requirements.txt ruff
 
       - name: Lint
@@ -26,8 +26,12 @@ jobs:
       - name: Unit tests
         run: python -m pytest tests -q
 
-      - name: Smoke train + evaluate (random data, random-weight decoder)
+      - name: Smoke train + evaluate, image and audio (random data, random-weight decoders)
         run: |
-          python train.py --variant B --smoke --steps 10 --log-every 5 --batch-size 16 --lpips-weight 0 --out runs/ci
-          python evaluate.py --ckpt runs/ci/last.pt --eval-size 16 --no-lpips --results runs/ci_results
-          cat runs/ci_results/results.csv
+          python train.py --modality image --variant B --smoke --steps 10 --log-every 5 --batch-size 16 \
+            --lpips-weight 0 --out runs/ci/image_B
+          python train.py --modality audio --variant B --smoke --steps 10 --log-every 5 --out runs/ci/audio_B
+          python evaluate.py --ckpt runs/ci/image_B/last.pt --eval-size 16 --no-lpips --results runs/ci/results
+          python evaluate.py --ckpt runs/ci/audio_B/last.pt --eval-size 4 --results runs/ci/results
+          python plot.py --runs runs/ci --out runs/ci/collapse.png
+          cat runs/ci/results/results.csv

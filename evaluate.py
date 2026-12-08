@@ -1,9 +1,11 @@
-"""Evaluate a checkpoint on the first 10,000 CelebA test images.
+"""Evaluate a checkpoint on held-out data and write its row to results/results.csv.
 
-    python evaluate.py --ckpt runs/B/last.pt
+    python evaluate.py --ckpt runs/image_B/last.pt     # first 10,000 CelebA test faces
+    python evaluate.py --ckpt runs/audio_B/last.pt     # first 4 s of the first 200 test-clean utterances
 
-Writes (or replaces) the variant's row in results/results.csv and saves results/recon_<variant>.png
-(top row: originals, bottom row: reconstructions).
+Images: PSNR, SSIM, LPIPS + results/recon_image_<variant>.png (top: originals, bottom: reconstructions).
+Audio:  SI-SDR, multi-resolution STFT distance, STOI + 3 original/reconstructed clips as .wav.
+Both:   codebook usage and perplexity on the eval set. A row with the same modality and variant is replaced.
 """
 import argparse
 import csv
@@ -11,14 +13,24 @@ from pathlib import Path
 
 import torch
 from torch.utils.data import DataLoader
-from torchvision.utils import save_image
 
-from tok.data import RandomImages, celeba
-from tok.decoder import PretrainedDecoder, random_vqvae
-from tok.metrics import CodeStats, psnr
-from tok.model import Tokenizer
+from tok.metrics import CodeStats
+from tok.modalities import MODALITIES, bits_per_item, load_tokenizer
 
-COLUMNS = ["variant", "steps", "bits_per_image", "usage", "perplexity", "psnr", "ssim", "lpips"]
+COLUMNS = ["modality", "variant", "steps", "bits_per_item", "usage", "perplexity",
+           "psnr", "ssim", "lpips", "si_sdr", "stft_dist", "stoi"]
+
+
+def write_row(path, row):
+    rows = []
+    if path.exists():
+        with open(path, newline="") as f:
+            rows = [r for r in csv.DictReader(f) if (r["modality"], r["variant"]) != (row["modality"], row["variant"])]
+    rows = sorted(rows + [row], key=lambda r: (r["modality"], r["variant"]))
+    with open(path, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=COLUMNS, restval="")
+        w.writeheader()
+        w.writerows(rows)
 
 
 @torch.no_grad()
@@ -26,59 +38,41 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ckpt", required=True)
     ap.add_argument("--data-root", default="data")
-    ap.add_argument("--eval-size", type=int, default=10000)
+    ap.add_argument("--test-split", default="test-clean", help="audio only: folder name of the test split")
+    ap.add_argument("--eval-size", type=int, default=None, help="default: 10,000 images or 200 audio clips")
     ap.add_argument("--batch-size", type=int, default=100)
     ap.add_argument("--results", default="results")
     ap.add_argument("--no-lpips", action="store_true")
     args = ap.parse_args()
 
-    from torchmetrics.functional.image import structural_similarity_index_measure as ssim
-
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    ck = torch.load(args.ckpt, map_location=device)
-    decoder = PretrainedDecoder(random_vqvae() if ck["smoke"] else None)
-    model = Tokenizer(decoder, ck["variant"]).to(device).eval()
-    model.load_state_dict(ck["model"], strict=False)  # decoder weights come from the hub, not the checkpoint
+    model, ck = load_tokenizer(args.ckpt, device)
+    spec = MODALITIES[ck["modality"]]
+    args.eval_size = args.eval_size or (10000 if ck["modality"] == "image" else 200)
+    data = spec.test_set(args, ck["smoke"])
+    batch = args.batch_size if ck["modality"] == "image" else 1  # audio clips have different lengths
 
-    if ck["smoke"]:
-        data = RandomImages(args.eval_size, seed=1)
-    else:
-        data = celeba(args.data_root, "test", eval_size=args.eval_size)
-    lpips_fn = None
-    if not args.no_lpips:
-        import lpips
-        lpips_fn = lpips.LPIPS(net="vgg", verbose=False).to(device).eval()
-
-    stats = CodeStats(model.quantizer.num_codes)
-    sums, n = {"psnr": 0.0, "ssim": 0.0, "lpips": 0.0}, 0
-    out = Path(args.results)
-    out.mkdir(parents=True, exist_ok=True)
-    for x in DataLoader(data, batch_size=args.batch_size):
+    evaluator = spec.evaluator(device, use_lpips=not args.no_lpips)
+    stats = CodeStats(model.quantizer.num_codes, spec.stages)
+    xs, x_hats = [], []
+    for x in DataLoader(data, batch_size=batch):
         x = x.to(device)
         x_hat, _, idx, _ = model(x)
         stats.update(idx)
-        sums["psnr"] += psnr(x_hat, x)
-        sums["ssim"] += ssim((x_hat + 1) / 2, (x + 1) / 2, data_range=1.0, reduction="sum").item()
-        if lpips_fn is not None:
-            sums["lpips"] += lpips_fn(x_hat, x).sum().item()
-        if n == 0:
-            save_image((torch.cat([x[:8], x_hat[:8]]) + 1) / 2, out / f"recon_{ck['variant']}.png", nrow=8)
-        n += x.shape[0]
+        evaluator.update(x_hat, x)
+        if len(xs) < 3:
+            xs.append(x.cpu())
+            x_hats.append(x_hat.cpu())
 
-    row = {"variant": ck["variant"], "steps": ck["step"], "bits_per_image": f"{model.bits_per_image():.1f}",
+    out = Path(args.results)
+    out.mkdir(parents=True, exist_ok=True)
+    name = f"{ck['modality']}_{ck['variant']}"
+    evaluator.save_examples(xs, x_hats, out, name)
+    row = {"modality": ck["modality"], "variant": ck["variant"], "steps": ck["step"],
+           "bits_per_item": f"{bits_per_item(ck['modality'], model):.0f}",
            "usage": f"{stats.usage():.4f}", "perplexity": f"{stats.perplexity():.1f}",
-           "psnr": f"{sums['psnr'] / n:.3f}", "ssim": f"{sums['ssim'] / n:.4f}",
-           "lpips": f"{sums['lpips'] / n:.4f}" if lpips_fn is not None else ""}
-    path = out / "results.csv"
-    rows = []
-    if path.exists():
-        with open(path, newline="") as f:
-            rows = [r for r in csv.DictReader(f) if r["variant"] != row["variant"]]
-    rows = sorted(rows + [row], key=lambda r: r["variant"])
-    with open(path, "w", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=COLUMNS)
-        w.writeheader()
-        w.writerows(rows)
+           **{k: f"{v:.4f}" for k, v in evaluator.result().items()}}
+    write_row(out / "results.csv", row)
     print(row)
 
 

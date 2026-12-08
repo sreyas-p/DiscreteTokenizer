@@ -20,11 +20,11 @@ import torch
 import torch.nn.functional as F
 
 from tok.data import RandomImages, celeba
-from tok.decoder import PretrainedDecoder, random_vqvae
 from tok.metrics import CodeStats
+from tok.modalities import MODALITIES, bits_per_item
 from tok.model import Tokenizer
-
-NAMES = {"A": "plain VQ (no fix)", "B": "EMA + k-means + restarts", "C": "low-dim cosine codes", "D": "FSQ"}
+from tok.quantizers import VARIANTS as NAMES
+from tok.viz import image_token_map
 
 
 def bar(frac, width=30):
@@ -38,13 +38,6 @@ def sparkline(counts, buckets=40):
     c = c[: (len(c) // buckets) * buckets].view(buckets, -1).sum(1)
     c = c / c.max().clamp(min=1)
     return "".join(" ▁▂▃▄▅▆▇█"[int(v * 8)] for v in c)
-
-
-def token_map(ids, num_codes, size=64):
-    """(B, 256) token ids -> (B, 3, size, size) image with one fixed random color per code."""
-    palette = torch.rand(num_codes, 3, generator=torch.Generator().manual_seed(0))
-    img = palette[ids.view(-1, 16, 16)].permute(0, 3, 1, 2)
-    return F.interpolate(img, size=size, mode="nearest")
 
 
 def section(title):
@@ -64,19 +57,24 @@ def main():
     args = ap.parse_args()
     torch.manual_seed(0)
 
-    decoder = PretrainedDecoder(None if args.real else random_vqvae())
+    spec = MODALITIES["image"]
+    decoder = spec.decoder(smoke=not args.real)
+
+    def tokenizer(variant):  # every variant shares the one frozen decoder
+        return Tokenizer(spec.encoder(), decoder, variant, spec.latent_dim, spec.stages)
+
     data = celeba(args.data_root, "test", eval_size=args.images) if args.real else RandomImages(args.images, seed=1)
     x = torch.stack([data[i] for i in range(len(data))])
     with torch.no_grad():
-        target = torch.cat([decoder.teacher_latents(b) for b in x.split(16)])
+        target = torch.cat([decoder.teacher_latents(b) for b in x.split(16)]).flatten(2).transpose(1, 2)
 
     section("1. An image becomes tokens")
-    model = Tokenizer(decoder, "B")
+    model = tokenizer("B")
     with torch.no_grad():
-        _, ids, _ = model.tokenize(x[:1])
+        ids = model.tokenize(x[:1])[1]
     grid = ids.view(16, 16)
     print(f"   one 64x64 image -> {grid.numel()} tokens x {model.quantizer.bits:.0f} bits = "
-          f"{model.bits_per_image():.0f} bits (raw pixels: {64 * 64 * 3 * 8:,} bits)")
+          f"{bits_per_item('image', model):.0f} bits (raw pixels: {64 * 64 * 3 * 8:,} bits)")
     for row in grid[:4]:
         print("   " + " ".join(f"{int(t):4d}" for t in row[:12]) + "  ...")
     print("   ...")
@@ -85,13 +83,13 @@ def main():
     results = {}
     for v in args.variants:
         torch.manual_seed(0)
-        model = Tokenizer(decoder, v)
+        model = tokenizer(v)
         opt = torch.optim.AdamW(model.trainable_parameters(), lr=2e-4 * 5)  # higher lr: a short demo run
         stats = CodeStats(model.quantizer.num_codes)
         t0 = time.time()
         for step in range(1, args.steps + 1):
             i = torch.randint(0, len(x), (args.batch_size,))
-            z_q, idx, q_loss = model.tokenize(x[i])
+            z_q, idx, q_loss, _ = model.tokenize(x[i])
             loss = F.mse_loss(model.to_decoder(z_q), target[i]) + q_loss
             opt.zero_grad()
             loss.backward()
@@ -99,7 +97,7 @@ def main():
             if step % 10 == 0 or step == args.steps:
                 stats.reset_counts()
                 with torch.no_grad():
-                    _, idx_all, _ = model.tokenize(x)
+                    idx_all = model.tokenize(x)[1]
                 stats.update(idx_all)
                 sys.stdout.write(f"\r   {v}  {NAMES[v]:<26} step {step:4d}  usage {bar(stats.usage())} "
                                  f"{stats.usage() * 100:5.1f}%")
@@ -121,7 +119,7 @@ def main():
         for model, *_ in results.values():
             x_hat, _, ids, _ = model(x[:8])
             rows.append(x_hat)
-            token_rows.append(token_map(ids, model.quantizer.num_codes))
+            token_rows.append(image_token_map(ids, model.quantizer.num_codes))
     images = {"recon.png": (torch.cat(rows) + 1) / 2, "tokens.png": torch.cat(token_rows)}
     for name, grid in images.items():
         grid = F.interpolate(grid, scale_factor=4, mode="nearest")  # 4x: readable on a projector

@@ -1,7 +1,13 @@
 torch
 torchvision
+torchaudio
 diffusers
 vector-quantize-pytorch==1.31.6
 lpips
 torchmetrics
 pytest
+pystoi
+gradio
+matplotlib
+soundfile
+transformers
