@@ -29,11 +29,13 @@ from torchvision import transforms as T
 SPLITS = {"train": 0, "valid": 1, "test": 2}
 
 
-def _find(base, pattern):
-    hits = sorted(base.rglob(pattern))
-    if not hits:
-        raise FileNotFoundError(f"no {pattern} under {base}; see the README for where to put CelebA")
-    return hits[0]
+def _find(base, pattern, max_depth=4):
+    """First match of `pattern` at most `max_depth` folders below base. Never walks into the 200k image files."""
+    for depth in range(max_depth + 1):
+        hits = sorted(base.glob("/".join(["*"] * depth + [pattern])))
+        if hits:
+            return hits[0]
+    raise FileNotFoundError(f"no {pattern} within {max_depth} folders of {base}; see the README for CelebA")
 
 
 def read_partition(path):
@@ -49,10 +51,7 @@ def read_partition(path):
 class CelebA(Dataset):
     def __init__(self, root="data", split="train", image_size=64, limit=None):
         base = Path(root) / "celeba" if (Path(root) / "celeba").is_dir() else Path(root)
-        partition = next((p for p in sorted(base.rglob("list_eval_partition.*")) if p.suffix in (".txt", ".csv")),
-                         None)
-        if partition is None:
-            raise FileNotFoundError(f"no list_eval_partition.txt/.csv under {base}")
+        partition = _find(base, "list_eval_partition.[tc][xs][tv]")  # .txt (official) or .csv (Kaggle)
         self.image_dir = _find(base, "000001.jpg").parent
         self.files = [name for name, s in read_partition(partition) if s == SPLITS[split]][:limit]
         self.tf = T.Compose([T.CenterCrop(178), T.Resize(image_size), T.ToTensor(),

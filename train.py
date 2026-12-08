@@ -54,9 +54,11 @@ def main():
     out = Path(args.out or f"runs/{args.modality}_{args.variant}")
     out.mkdir(parents=True, exist_ok=True)
 
+    print(f"loading {args.modality} data from {args.data_root} ...", flush=True)
     loader = DataLoader(spec.train_set(args), batch_size=args.batch_size or spec.batch_size, shuffle=True,
                         drop_last=True, num_workers=0 if args.smoke else args.num_workers,
                         generator=torch.Generator().manual_seed(args.seed))
+    print(f"{len(loader.dataset):,} training items; loading the pretrained decoder ...", flush=True)
     model = build_tokenizer(args.modality, args.variant, args.smoke).to(device)
     lpips_fn = None
     if args.modality == "image" and args.lpips_weight > 0:
@@ -81,7 +83,7 @@ def main():
 
     print(f"{args.modality} {args.variant} ({VARIANTS[args.variant]}): {bits_per_item(args.modality, model):.0f} "
           f"bits/{spec.unit}, {sum(p.numel() for p in model.trainable_parameters()) / 1e6:.2f}M trainable params, "
-          f"device {device}")
+          f"device {device}", flush=True)
     # bf16 only where the GPU supports it (not on T4/P100, where it is slow); quantizers always run in fp32
     use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported(including_emulation=False)
     amp = dict(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16)
@@ -107,6 +109,9 @@ def main():
             stats.update(idx, step)
             for k, v in {"loss": loss, **terms}.items():
                 sums[k] = sums.get(k, 0.0) + float(v.detach())
+            if step == 1:
+                print(f"first step done in {time.time() - t0:.1f} s; a progress line follows every "
+                      f"{args.log_every} steps", flush=True)
             if step % args.log_every == 0 or step == args.steps:
                 n = args.log_every if step % args.log_every == 0 else step % args.log_every
                 row = {"step": step, **{k: v / n for k, v in sums.items()}, "usage": stats.usage(),
