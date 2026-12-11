@@ -16,7 +16,10 @@ Audio: any folder of .flac / .wav speech, e.g. LibriSpeech (openslr.org/12) or L
 Files are read with soundfile, resampled once to 16 kHz and peak-normalized. Training uses random 1 s crops
 (silent crops are skipped); evaluation uses the first seconds of the first `eval_size` files of the test split.
 """
+import io
 import random
+import shutil
+import subprocess
 from pathlib import Path
 
 import soundfile as sf
@@ -98,9 +101,21 @@ def audio_files(root, split):
     return files
 
 
+def _read_any(path):
+    """soundfile for wav/flac/ogg; ffmpeg for everything else (m4a, mp3, webm...), e.g. uploads in the app."""
+    try:
+        return sf.read(str(path), dtype="float32", always_2d=True)
+    except sf.LibsndfileError:
+        if shutil.which("ffmpeg") is None:
+            raise ValueError(f"cannot read {Path(path).suffix} audio without ffmpeg; use a .wav or .flac file")
+        wav = subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-ac", "1", "-ar", str(SAMPLE_RATE),
+                              "-f", "wav", "pipe:1"], capture_output=True, check=True).stdout
+        return sf.read(io.BytesIO(wav), dtype="float32", always_2d=True)
+
+
 def load_audio(path, max_seconds=None):
-    """Mono float32 waveform at 16 kHz, shape (1, T), peak-normalized to 0.95."""
-    x, sr = sf.read(str(path), dtype="float32", always_2d=True)
+    """Mono float32 waveform at 16 kHz, shape (1, T), peak-normalized to 0.95. Reads any format ffmpeg knows."""
+    x, sr = _read_any(path)
     x = torch.from_numpy(x).mean(1)
     if sr != SAMPLE_RATE:
         x = AF.resample(x, sr, SAMPLE_RATE)

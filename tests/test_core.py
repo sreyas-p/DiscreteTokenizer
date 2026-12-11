@@ -138,3 +138,16 @@ def test_speech_loader_resamples_crops_and_skips_silence(tmp_path):
         assert x.pow(2).mean().sqrt() > 1e-2                                # the silent file is never returned
     test = speech(tmp_path, "test-clean", eval_size=2, train=False)
     assert len(test) == 2 and test[0].shape == (1, 32000)  # 2 s at 24 kHz -> 32,000 samples at 16 kHz
+
+
+@pytest.mark.skipif(__import__("shutil").which("ffmpeg") is None, reason="needs ffmpeg")
+def test_load_audio_reads_m4a_through_ffmpeg(tmp_path):
+    import subprocess
+
+    from tok.data import load_audio
+
+    path = tmp_path / "clip.m4a"
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=300:duration=1", "-c:a", "aac",
+                    str(path)], check=True)
+    x = load_audio(path)
+    assert x.shape[0] == 1 and 15000 < x.shape[1] < 17000 and abs(x.abs().max().item() - 0.95) < 1e-4
